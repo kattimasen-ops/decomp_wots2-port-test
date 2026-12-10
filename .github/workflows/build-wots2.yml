@@ -7,8 +7,12 @@ on:
         description: 'Build abbrechen, wenn ein Patch nichts aendert oder sein Muster nicht findet'
         type: boolean
         default: false
+      variant_name:
+        description: 'Name der Variante im Artefakt (z. B. basis, ohne-cache), damit mehrere Builds unterscheidbar sind'
+        type: string
+        default: ''
       skip_patches:
-        description: 'Patches ueberspringen (Komma-Liste, z. B. wots2-chara-mgr-find-cache.py,wots2-collision-cache.py), zur Fehlersuche'
+        description: 'Patches ueberspringen, Komma-Liste. Gruppen: @opt (alles Optionale), @perf2 (neue Performance-Patches), @cache, @math, @npc, @fxhud, @timing, @delta, @gs. Einzeln: wots2-collision-cache.py'
         type: string
         default: ''
   push:
@@ -207,6 +211,36 @@ jobs:
 
           : > patch.log
 
+          # Gruppen fuer skip_patches (Fehlersuche): @cache @math @npc @fxhud @timing @delta @gs, @opt = alles ausser den
+          # unverzichtbaren Anpassungen (gles, sdl2-doublebuffer, splash, init-diag, pad-swap, config-defaults, Diagnose)
+          w2_group() {
+            case "$1" in
+              cache) echo "wots2-chara-resources-cache.py wots2-chara-mgr-find-cache.py wots2-chara-body-last-array.py wots2-map-collision-cell-cache.py wots2-collision-cache.py" ;;
+              math) echo "wots2-collision-neon.py wots2-collision-relative-neon.py wots2-motion-neon.py wots2-hle-neon-matmul.py" ;;
+              npc) echo "wots2-npc-lod-closer.py wots2-npc-max-dist.py wots2-npc-sim-distance.py wots2-chara-draw-lod.py wots2-chara-pose-pool.py wots2-skeleton-swing-skip.py wots2-sword-draw-dist.py wots2-no-sword-shadow.py wots2-chara-fade-flag.py" ;;
+              fxhud) echo "wots2-fx-scale.py wots2-hud-fast-text.py" ;;
+              timing) echo "wots2-app-timing.py wots2-frame-timing.py wots2-gs-frame-timing.py" ;;
+              delta) echo "wots2-app-deltatime.py" ;;
+              gs) echo "wots2-gles-precision.py wots2-neon.py wots2-gs-tex-storage.py wots2-gs-invalidate.py wots2-gs-shader-cache.py wots2-gs-batch-2d.py wots2-gs-combat.py wots2-gs-state-dedup.py wots2-gs-no-bump.py wots2-gs-lights-cap.py wots2-gs-bloom-env.py wots2-gs-no-post-env.py wots2-gs-novsync.py wots2-gs-no-mipmap.py wots2-gs-lazy-state.py wots2-gs-npc-fade.py wots2-gs-backface-cull.py wots2-gs-tex-cache.py wots2-map-batching.py wots2-neon-skinning.py wots2-reduce-shadow.py" ;;
+              perf2) echo "wots2-gs-unpack-lut.py wots2-model-batch-pool.py wots2-model-light-fast.py" ;;
+              opt)    echo "$(w2_group perf2) $(w2_group cache) $(w2_group math) $(w2_group npc) $(w2_group fxhud) $(w2_group timing) $(w2_group delta) $(w2_group gs)" ;;
+            esac
+          }
+          w2_expand_skip() {
+            local tok out=""
+            for tok in $(echo "${WOTS2_SKIP_PATCHES:-}" | tr ',' ' '); do
+              case "$tok" in
+                @*) out="$out $(w2_group "${tok#@}")" ;;
+                *.py) out="$out $tok" ;;
+                *) out="$out $tok.py" ;;
+              esac
+            done
+            echo "$out"
+          }
+          W2_SKIP_LIST=" $(w2_expand_skip) "
+          [ "$W2_SKIP_LIST" != "  " ] && echo "skip_patches: $(echo $W2_SKIP_LIST | wc -w) Patch(es) werden uebersprungen" | tee -a patch.log
+
+
           # Hash ueber alle Quelldateien: zeigt, ob ein Patch wirklich etwas aendert.
           # (Im Container gibt es beim Checkout kein .git, 'git diff' geht nicht.)
           tree_hash() {
@@ -222,13 +256,11 @@ jobs:
           # wenn es fehlt oder nichts veraendert hat.
           apply() {
             local name="$1" target="$2" S h1 h2 rc
-            if [ -n "${WOTS2_SKIP_PATCHES:-}" ]; then
-              case ",${WOTS2_SKIP_PATCHES// /}," in
-                *",$name,"*|*",${name%.py},"*)
-                  echo "== patches/$name == UEBERSPRUNGEN (skip_patches)" | tee -a patch.log
-                  return 0 ;;
-              esac
-            fi
+            case "$W2_SKIP_LIST" in
+              *" $name "*)
+                echo "== patches/$name == UEBERSPRUNGEN (skip_patches)" | tee -a patch.log
+                return 0 ;;
+            esac
             S=$(find_script "$name")
             if [ -z "$S" ]; then
               echo "PATCH-WARNUNG: $name FEHLT (weder in patches/ noch im Repo-Root)" | tee -a patch.log
@@ -412,6 +444,14 @@ jobs:
 
           apply wots2-chara-fade-flag.py src/native/hle_chara.cpp
 
+          # --- Performance 2 (nur Render/CPU, keine Spiel-Logik; Gruppe @perf2): laufen NACH map-batching/neon-skinning ---
+
+          apply wots2-gs-unpack-lut.py src/hal/gs.cpp
+
+          apply wots2-model-batch-pool.py src/native/model.cpp
+
+          apply wots2-model-light-fast.py src/native/model.cpp
+
           echo "== Patches fertig ==" | tee -a patch.log
 
           # ── Zusammenfassung: alles, was nicht sauber lief, als Annotation ──
@@ -585,7 +625,7 @@ jobs:
       - name: Upload Artefakt (Bundle)
         uses: actions/upload-artifact@v4
         with:
-          name: wots2-rk3326
+          name: ${{ (github.event_name == 'workflow_dispatch' && inputs.variant_name != '') && format('wots2-rk3326-{0}', inputs.variant_name) || 'wots2-rk3326' }}
           path: dist/wots2-rk3326.tar.gz
           retention-days: 30
           if-no-files-found: error
